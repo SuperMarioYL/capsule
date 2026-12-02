@@ -27,6 +27,7 @@ CHANGELOG = REPO_ROOT / "CHANGELOG.md"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 SITE_JSON = REPO_ROOT / "web" / "site.json"
 DEMO_RESULTS = REPO_ROOT / "docs" / "demo-results.json"
+UV_LOCK = REPO_ROOT / "uv.lock"
 READMES = (REPO_ROOT / "README.md", REPO_ROOT / "README.en.md")
 
 
@@ -91,3 +92,21 @@ def test_site_json_versions_match_version_file():
 def test_demo_results_version_matches_version_file():
     demo = json.loads(DEMO_RESULTS.read_text(encoding="utf-8"))
     assert demo["version"] == _version()
+
+
+def test_uv_lock_project_version_matches_version_file():
+    """``uv.lock`` records the editable project's OWN version, not just deps.
+
+    It lagged three releases (``0.5.0`` on the ``0.7.0`` tree) and every
+    ``uv run`` silently rewrote it, so the bump it received was a dirty tree
+    rather than a deliberate release surface. It is derived from ``VERSION``
+    like every other surface.
+    """
+    text = UV_LOCK.read_text(encoding="utf-8")
+    match = re.search(
+        r'^name = "capsule"\nversion = "([^"]+)"', text, re.MULTILINE
+    )
+    assert match is not None, "uv.lock has no editable capsule package entry"
+    assert match.group(1) == _version(), (
+        f"uv.lock pins capsule {match.group(1)}, VERSION is {_version()}"
+    )

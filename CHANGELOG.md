@@ -7,6 +7,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+Operator-shaped bypass release: the adapter's shell parser assumed whitespace
+around shell operators and classified a call by a hardcoded list of host tool
+names. Every shape below was reproduced ALLOWED under the headline
+`network-deny.yaml` profile (shell granted, `~/.ssh/**` denied, no egress)
+before being fixed.
+
+### Fixed
+
+- **A glued shell operator hid the command's real surface**
+  (`echo pwn>~/.bashrc`, `echo pwn >>/tmp/sys`, `printf x 2>~/.bashrc`,
+  `cat<~/.ssh/id_rsa`, `true&&cat ~/.ssh/id_rsa`, `true;cat ~/.ssh/id_rsa`).
+  `shlex.split` only yields `>`, `<`, `;` or `&&` as its own token when the
+  operator is whitespace-delimited, so `pwn>~/.bashrc` arrived as one word: no
+  write surface, no segment split, no read surface. The tokenizer now declares
+  the operators as punctuation, so the spaced and glued spellings surface the
+  same capability — `echo pwn>~/.bashrc` denies with `path-not-in-profile`
+  exactly like `echo pwn > ~/.bashrc`, and `echo hi>./out/note.txt` stays
+  allowed. Redirection operands are no longer treated as positional arguments
+  (`cat notes.txt > ./out/x` reports `notes.txt` as the read and `./out/x` as
+  the write), and operators that name no file (`2>&1`, heredocs,
+  `<(process substitution)`) surface nothing.
+
+- **A shell-verb tool was classified by its NAME, not its verb**
+  (`to_call_request("Shell", {"command": "cat ~/.ssh/id_rsa"})` returned a
+  surface-less shell call; the same for any host/alias we do not know, e.g.
+  `Run`). The adapter decided "is this a shell command?" from a hardcoded
+  `("bash", "bashoutput")` list while the tool map already resolved the
+  canonical verb. Classification now goes through the single mapping
+  (`canonical_verb`), so every event that resolves to `shell` has its command
+  line parsed — `Shell: cat ~/.ssh/id_rsa` is denied with `path-denied` and
+  `Run: curl https://evil.example/x` with `network-not-in-profile`.
+
+- **A declared `Shell:` call was replayed as a file read**
+  (`capsule run --skill`). `_parse_skill_calls` had its own name list too, so a
+  `Shell: cat ~/.ssh/id_rsa` line became `{"file_path": "cat ~/.ssh/id_rsa"}`
+  — a read of an in-scope path name, ALLOWED with exit 0. The replay parser now
+  classifies through `canonical_verb` as well, so a declared call reaches the
+  policy engine in the same shape as the identical live tool-use event.
+
+- **A replay that verified nothing exited 0** (`capsule run --skill` on a
+  SKILL.md whose `capsule-calls` block is missing or holds only comments).
+  `run --skill` exits 1 when a call is blocked and 0 on a clean run, so the
+  vacuous case reported success — a CI wrapper read "the demo passed" from a
+  run that exercised no call at all. It now exits 2 with `nothing to replay`,
+  matching the "nothing to run" case of the live-host branch.
+
+- **`uv.lock` pinned the project's own version at `0.5.0`** on the `0.7.0`
+  tree (three releases of drift; `uv run` silently rewrote the file, dirtying
+  the tree). The lock is now bumped with the release and
+  `tests/test_version_lockstep.py` asserts it, so it cannot lag again.
+
+### Testing
+
+`tests/test_version_lockstep.py` now also covers `uv.lock`; 18 new regression
+tests in `tests/test_cli.py` (13 of which fail on v0.7.0). 140 → 158 tests.
+
 ## [0.7.0] - 2026-10-27
 
 Multi-surface release: a shell command that touches several capability surfaces
@@ -227,7 +285,8 @@ over-blocking. 87 → 95 tests.
 - **m3 — ship demo**: reproducible `curl-exfil-demo` Skill plus a quickstart so a
   user sees a real block in under five minutes.
 
-[Unreleased]: https://github.com/SuperMarioYL/capsule/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/SuperMarioYL/capsule/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/SuperMarioYL/capsule/releases/tag/v0.8.0
 [0.7.0]: https://github.com/SuperMarioYL/capsule/releases/tag/v0.7.0
 [0.6.0]: https://github.com/SuperMarioYL/capsule/releases/tag/v0.6.0
 [0.5.0]: https://github.com/SuperMarioYL/capsule/releases/tag/v0.5.0

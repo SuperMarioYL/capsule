@@ -34,6 +34,7 @@ from rich.table import Table
 from rich.text import Text
 
 from capsule import __version__
+from capsule.hosts.claude_code import canonical_verb
 from capsule.hosts.registry import DEFAULT_HOST, get_adapter
 from capsule.interpose import CapabilityViolation, Interposer
 from capsule.profile import Profile, ProfileError, load_profile_file
@@ -75,9 +76,16 @@ def _parse_skill_calls(skill_md: str) -> list[tuple[str, dict]]:
         if not m:
             continue
         tool, payload = m.group(1), m.group(2).strip()
-        if tool.lower() in ("bash", "bashoutput"):
+        # Classify through the adapter's canonical verb, the same mapping a live
+        # tool-use event goes through, so a declared call cannot be replayed
+        # under a different capability than the identical live call:
+        # ``Shell: cat ~/.ssh/id_rsa`` used to be handed over as a file_path
+        # read of the whole command line and was ALLOWED under a profile that
+        # denies ~/.ssh.
+        verb = canonical_verb(tool)
+        if verb == "shell":
             calls.append((tool, {"command": payload}))
-        elif tool.lower() in ("webfetch", "websearch"):
+        elif verb == "net_fetch":
             calls.append((tool, {"url": payload}))
         else:
             calls.append((tool, {"file_path": payload}))
@@ -395,9 +403,15 @@ def _run_skill_replay(
     )
 
     if not calls:
+        # A replay that verifies NOTHING must not report success. `run --skill`
+        # exits 1 when a call was blocked and 0 on a clean run, so exiting 0
+        # for a skill with no `capsule-calls` entries told a CI wrapper the demo
+        # had passed when it had exercised no call at all.
         _err.print(
-            "[yellow]no `capsule-calls` block found in the skill — nothing to replay.[/]"
+            "[yellow]nothing to replay:[/] the skill declares no "
+            "[bold]capsule-calls[/] entries — no call was verified."
         )
+        raise SystemExit(2)
 
     blocked = 0
     for tool_name, tool_input in calls:

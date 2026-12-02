@@ -56,6 +56,7 @@ __all__ = [
     "ClaudeCodeAdapter",
     "to_call_request",
     "check_tool_use",
+    "canonical_verb",
     "HOST_NAME",
     "TOOL_MAP",
 ]
@@ -97,6 +98,19 @@ TOOL_MAP: dict[str, str] = {
 #: casing. ``str.title()`` is NOT enough: it lower-cases the F in ``WebFetch``
 #: (and the E in ``MultiEdit``), so a lower-cased index is the correct fix.
 _TOOL_MAP_LOWER: dict[str, str] = {k.lower(): v for k, v in TOOL_MAP.items()}
+
+
+def canonical_verb(tool_name: str) -> str:
+    """Map a host tool name to Capsule's canonical verb (unknown → ``shell``).
+
+    The single definition of "which canonical verb is this tool": the adapter
+    and the ``capsule-calls`` replay parser both classify through here, so a
+    second hand-kept name list cannot drift from :data:`TOOL_MAP` (the drift
+    that let ``Shell: cat ~/.ssh/id_rsa`` be replayed as a file read of the
+    whole command line).
+    """
+    return _TOOL_MAP_LOWER.get(str(tool_name or "").strip().lower(), "shell")
+
 
 #: Shell verbs that read a file argument — used to recover the *path* a Bash
 #: command targets so a ``cat ~/.ssh/id_rsa`` is checked as a path read, not an
@@ -202,13 +216,22 @@ _SHELL_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c$")
 #: segment's path or host) is carried into the CallRequest — otherwise only
 #: the FIRST segment was inspected and ``true && cat ~/.ssh/id_rsa`` or
 #: ``echo 'cat ...' | bash`` reached the interpreter with no path attached.
-_SEGMENT_SEPS = {"|", ";", "&&", "||"}
+_SEGMENT_SEPS = {"|", ";", "&&", "||", "|&", "&"}
 
-#: Output-redirection tokens — ``>``, ``>>``, and their fd-prefixed forms
-#: (``2>``, ``&>``, ``1>>``). The token AFTER one is a file WRITE target and
-#: must surface as an ``access="write"`` path so the profile's write scope
+#: Output-redirection operators. The token AFTER one is a file WRITE target
+#: and must surface as an ``access="write"`` path so the profile's write scope
 #: (e.g. ``./out/**``) applies to shell redirects, not just to edit_file.
-_REDIRECT_RE = re.compile(r"^(?:\d+|&)?>>?$")
+_WRITE_REDIRECTS = {">", ">>", "&>", "&>>", ">|"}
+#: Input-redirection operator. The token AFTER it is a file READ target, so
+#: ``cat<~/.ssh/id_rsa`` is a read of the key and not an opaque command word.
+_READ_REDIRECTS = {"<"}
+#: Redirection operators that name NO file: ``2>&1`` duplicates a descriptor,
+#: ``<<``/``<<<`` introduce a heredoc/herestring body. Surfacing their operand
+#: would invent a write/read that does not happen.
+_FD_ONLY_REDIRECTS = {">&", "<&", "<<", "<<<"}
+#: Every redirection operator — excluded from a verb's positional arguments so
+#: an operator is never mistaken for the path a command targets.
+_REDIRECT_OPERATORS = _WRITE_REDIRECTS | _READ_REDIRECTS | _FD_ONLY_REDIRECTS
 
 #: Verbs whose first positional argument is a file write target.
 _FILE_WRITE_CMDS = {"tee"}
@@ -380,6 +403,74 @@ def _combine_surfaces(surfaces: list[CallRequest], raw: str) -> CallRequest:
     )
 
 
+def _tokenize(command: str) -> list[str]:
+    """Split a command line into tokens with shell operators kept separate.
+
+    ``shlex.split`` only yields ``>``, ``;`` or ``&&`` as their own token when
+    the operator is surrounded by whitespace, so ``echo pwn>~/.bashrc``
+    arrived as one word named ``pwn>~/.bashrc`` and every operator-driven
+    surface below (redirect writes, segment splits) was invisible — the glued
+    spelling was ALLOWED wherever the spaced spelling was DENIED. Declaring
+    the operators as punctuation makes the operator its own token in both
+    spellings, which is what the segment and redirect walkers already assume.
+
+    Raises :class:`ValueError` for unbalanced quotes, exactly as
+    ``shlex.split`` does.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+    lexer.whitespace_split = True
+    lexer.commenters = ""  # keep a literal '#' (shlex.split's comments=False)
+    return list(lexer)
+
+
+def _redirect_surfaces(tokens: list[str], raw: str) -> list[CallRequest]:
+    """Every ``>`` write / ``<`` read target named by ONE segment's redirects.
+
+    A redirection operator's operand is a real capability surface: ``echo x >
+    ~/.bashrc`` writes a path outside the write scope, and ``cat<~/.ssh/id_rsa``
+    reads a denied one. Operators that name no file (``2>&1``, heredocs) and
+    process substitutions (``<(cmd)``) are skipped — they would invent a
+    surface that the command does not touch.
+    """
+    surfaces: list[CallRequest] = []
+    for i, token in enumerate(tokens[:-1]):
+        target = tokens[i + 1]
+        if not target or target.startswith("("):
+            continue
+        if token in _WRITE_REDIRECTS:
+            surfaces.append(
+                CallRequest(tool="shell", path=target, access="write", raw=raw)
+            )
+        elif token in _READ_REDIRECTS:
+            surfaces.append(
+                CallRequest(tool="shell", path=target, access="read", raw=raw)
+            )
+    return surfaces
+
+
+def _positional_args(tokens: list[str]) -> list[str]:
+    """A segment's positional arguments: no flags, no redirections or operands.
+
+    A redirection operand belongs to the redirection, not to the verb — the
+    ``~/log`` in ``cat notes.txt > ~/log`` is a write target, so leaving it in
+    the positional list let ``_select_read_target`` report it as the file
+    ``cat`` reads.
+    """
+    args: list[str] = []
+    skip_operand = False
+    for token in tokens[1:]:
+        if skip_operand:
+            skip_operand = False
+            continue
+        if token in _REDIRECT_OPERATORS:
+            skip_operand = True
+            continue
+        if token.startswith("-"):
+            continue
+        args.append(token)
+    return args
+
+
 def _parse_bash(command: str) -> CallRequest:
     """Reduce a shell command line to a :class:`CallRequest`, fail-closed.
 
@@ -422,7 +513,7 @@ def _parse_bash(command: str) -> CallRequest:
         )
 
     try:
-        tokens = shlex.split(raw)
+        tokens = _tokenize(raw)
     except ValueError:
         # Unbalanced quotes etc. — cannot parse, stay fully restricted.
         return _combine_surfaces(surfaces, raw)
@@ -508,17 +599,12 @@ def _parse_segment(tokens: list[str], raw: str) -> list[CallRequest]:
 
     surfaces: list[CallRequest] = []
 
-    # An output redirect (``echo x > ~/.bashrc``) writes the NEXT token's path
-    # — surface it as a write so the profile's write scope applies. Collected
-    # alongside the verb's own surface rather than instead of it.
-    for i, t in enumerate(tokens[:-1]):
-        if _REDIRECT_RE.match(t):
-            surfaces.append(
-                CallRequest(tool="shell", path=tokens[i + 1], access="write", raw=raw)
-            )
-            break
+    # A redirect's operand is a surface (``echo x > ~/.bashrc`` writes the path,
+    # ``cat < ~/.ssh/id_rsa`` reads it) — collected alongside the verb's own
+    # surface rather than instead of it.
+    surfaces.extend(_redirect_surfaces(tokens, raw))
 
-    args = [t for t in tokens[1:] if not t.startswith("-")]
+    args = _positional_args(tokens)
 
     if verb in _NET_CMDS:
         for a in args:
@@ -608,10 +694,16 @@ def to_call_request(
         through.
     """
     data: Mapping[str, Any] = tool_input or {}
-    verb = _TOOL_MAP_LOWER.get(tool_name.lower(), "shell")
+    verb = canonical_verb(tool_name)
 
-    # Shell commands get parsed for intent (network / sensitive-path).
-    if tool_name.lower() in ("bash", "bashoutput"):
+    # Shell commands get parsed for intent (network / sensitive-path). The test
+    # is on the CANONICAL verb, not on a list of host tool names: a profile's
+    # ``tools:`` list is written in canonical verbs, so an event that resolves
+    # to ``shell`` — ``Bash``, ``BashOutput``, or a host/alias we do not know —
+    # must have its command line parsed, or ``Shell: cat ~/.ssh/id_rsa``
+    # degraded to a surface-less shell call that a ``shell``-granting profile
+    # allows.
+    if verb == "shell":
         command = str(data.get("command", "")).strip()
         if command:
             return _parse_bash(command)
